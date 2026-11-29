@@ -152,10 +152,19 @@ jobs:
             --build-arg APP_RELEASE=${GITHUB_SHA::8} \
             -t shopping-assistant:${{ github.sha }} .
 
+      # The image runs as APP_ENV=main. Since the widget hardening that refuses
+      # to start without a catalogue, a public origin, a host origin and a
+      # token secret, so the probe has to supply them or it never gets healthy.
+      # All inert: ".invalid" never resolves, and the probe contacts nothing.
       - name: It starts, answers its health check, and knows what it is
         run: |
           docker run -d --name probe -p 8080:8080 \
             -e GEMINI_API_KEY=not-a-real-key \
+            -e CATALOGUE_URL=https://catalogue.invalid \
+            -e CATALOGUE_TOKEN=not-a-real-token \
+            -e WIDGET_PUBLIC_ORIGIN=https://widget.invalid \
+            -e WIDGET_HOST_ORIGINS=https://shop.invalid \
+            -e CONVERSATION_TOKEN_SECRET=not-a-real-secret \
             shopping-assistant:${{ github.sha }}
           for _ in $(seq 1 30); do
             if curl -fs http://127.0.0.1:8080/healthz > health.json; then

@@ -1,9 +1,10 @@
 """Route B inside the cascade: deterministic lines, then a bounded model.
 
 Route C answers from the words already in the utterance and does not call a
-model. Route B hands the same text to the flash-lite session the cascade
-already uses. Spoken lines are remembered by a hash of the text so an
-identical sentence is replayed instead of synthesised again.
+model - where it has an answer. Where it has none, and a paid route is on,
+the same text goes to the flash-lite session the cascade already uses.
+Spoken lines are remembered by a hash of the text so an identical sentence
+is replayed instead of synthesised again.
 
 Native live audio stays on Route A, and only when this route is off.
 """
@@ -23,19 +24,43 @@ from src.voice.usage import TurnUsage
 log = logging.getLogger(__name__)
 
 
-def deterministic_reply(text: str) -> str:
-    """A short English line. No model, no catalogue call, no retailer name."""
-    folded = (text or "").strip()
-    if not folded:
+# Said when nothing paid may answer and Route C has no answer of its own.
+# English, and the same whatever was asked, which is why it is the last
+# resort and not the reply to a shopper who has just named a budget.
+NO_PAID_ROUTE = (
+    "Share a budget and the one thing that matters most, "
+    "and I will shortlist products, offers and store availability."
+)
+
+
+def deterministic_reply(text: str) -> str | None:
+    """What Route C can say without a model, or None when that is nothing.
+
+    No model, no catalogue call, no retailer name. Today the only utterance
+    it can answer is an empty one. A budget, a brand, "is it in stock" and
+    "the first one" all need the shortlist or the catalogue, and this route
+    holds neither, so it says so by returning None rather than by answering
+    with a sentence that ignores the question.
+    """
+    if not (text or "").strip():
         return "Tell me what you are looking for."
-    return (
-        "Share a budget and the one thing that matters most, "
-        "and I will shortlist products, offers and store availability."
-    )
+    return None
 
 
 class RoutedBrain:
-    """Pick Route C or the bounded text model for one utterance."""
+    """Pick Route C or the bounded text model for one utterance.
+
+    Route C is tried first and answers only what it actually can. The rest
+    goes to the bounded model whenever a paid route is on - including the
+    turns the router calls deterministic, because "deterministic" there
+    means "should not need a model", not "this file can answer it".
+
+    The first version answered every such turn with `NO_PAID_ROUTE`. On a
+    Route B call that was nearly all of them: "a Samsung phone under 20000",
+    "is it in stock", "EMI for the first one" and every sentence in Tamil
+    script got the same English line, with no search behind it, and only
+    "which is better" and "compare" ever reached the model.
+    """
 
     def __init__(self, inner: Any, *, route_b: bool, route_a: bool) -> None:
         self._inner = inner
@@ -52,8 +77,12 @@ class RoutedBrain:
     async def send(self, text: str) -> AsyncIterator[str]:
         route = choose(text, route_b=self._route_b, route_a=self._route_a)
         if route == "C":
-            yield deterministic_reply(text)
-            return
+            line = deterministic_reply(text)
+            if line is None and not (self._route_b or self._route_a):
+                line = NO_PAID_ROUTE
+            if line is not None:
+                yield line
+                return
         async for delta in self._inner.send(text):
             yield delta
 

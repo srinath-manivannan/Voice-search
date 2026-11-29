@@ -52,7 +52,7 @@ Guided is ₹0 for everyone. The paid tabs are bounded three ways:
 | `MAX_SESSION_INR` | 50 | **10** - one Live call stops at ₹10 (about four minutes) |
 | `MAX_SESSION_MINUTES` | 10 | 5 |
 | `CHAT_SESSION_CAP_INR` | 1.00 | 1.00 |
-| `LIVE_VOICE` | on | on while demos need it; `0` takes the paid Voice Call off entirely and the tab opens Guided by voice |
+| `LIVE_VOICE` | **off** | `1` turns the paid Voice Call on (add `VOICE_ROUTE_B=1` for the cheaper cascade); left unset, `/ws` refuses every call and the tab says live voice is disabled |
 
 With the defaults above, the worst day costs ₹300 of model spend whatever
 the traffic.

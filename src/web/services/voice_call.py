@@ -14,6 +14,10 @@ The ordering rules worth keeping in mind:
 - the trace is written in a `finally`. The calls worth having a trace of are
   the ones that fell over, and saving it only on the happy path loses exactly
   those.
+- a call that ends here is SAID to have ended. Returning from the handler
+  does not close a WebSocket, so the page stayed on "End Call" with the
+  microphone open, talking to nobody. `ending` is what the route closes the
+  socket with, and the page shows its reason.
 """
 
 from __future__ import annotations
@@ -24,6 +28,7 @@ import logging
 from contextlib import AsyncExitStack
 import time
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -91,6 +96,45 @@ CATALOGUE_TERMS = (
 )
 
 log = logging.getLogger(__name__)
+
+# The two ways a call closes: it finished, or something on this side failed.
+FINISHED = 1000
+WENT_WRONG = 1011
+# A close frame carries at most 123 bytes of reason (RFC 6455, section 5.5).
+# One byte over and the frame itself is refused, which loses the reason and
+# the close together.
+CLOSE_REASON_BYTES = 123
+
+# What the page is told. Plain enough to read to a customer, and none of them
+# names a setting, a vendor or a model: the log line beside each one does.
+UNEXPECTED = "the conversation ended unexpectedly"
+DROPPED = "The voice line dropped. Please start the call again."
+NOT_SET_UP = "Voice is not available right now. Please use Chat or Guided."
+
+
+@dataclass(frozen=True)
+class Ending:
+    """Why a call is over, in the two fields a close frame has."""
+
+    code: int = FINISHED
+    reason: str = ""
+
+    def __post_init__(self) -> None:
+        clipped = self.reason.encode("utf-8")[:CLOSE_REASON_BYTES]
+        # Cut on a byte boundary, so drop a character the cut split in two.
+        object.__setattr__(self, "reason", clipped.decode("utf-8", errors="ignore"))
+
+
+class CallDropped(RuntimeError):
+    """The model's stream ended while the caller was still on the line."""
+
+
+class CallUnavailable(RuntimeError):
+    """This deployment cannot place the call it was asked for.
+
+    Raised before any audio moves, with the reason in words a log reader can
+    act on. The page is told only that voice is unavailable.
+    """
 
 
 def remember(memory: CallMemory | None, payload: dict[str, Any]) -> None:
@@ -168,6 +212,12 @@ class VoiceCall:
         # Silence is not recorded here, so it does not earn a rupee.
         self._active = ActiveClock()
         self._active_mark = time.monotonic()
+        # What the route closes the socket with. A call nobody ended on this
+        # side leaves it as it is: finished, with nothing to explain.
+        self.ending = Ending()
+        # The conversation said its own goodbye. Its stream ending after that
+        # is the call finishing; ending without it is the line dropping.
+        self._said_goodbye = False
 
     # -- helpers ------------------------------------------------------------
 
@@ -195,6 +245,8 @@ class VoiceCall:
                 )
         self._note_active(payload)
         remember(self._memory, payload)
+        if payload.get("type") == "ended":
+            self._said_goodbye = True
         if (
             payload.get("type") == "turn"
             and payload.get("caller_reply")
@@ -280,6 +332,10 @@ class VoiceCall:
         log.warning("session stopped: %s", stop.reason)
         if self._talking is not None:
             self._talking.trace.record("budget_exceeded", reason=stop.reason)
+        # Said twice on purpose: once as a message while the socket is still
+        # open, and again as the reason it closes with, which is the one a
+        # page that missed the message still gets.
+        self.ending = Ending(FINISHED, stop.spoken)
         with contextlib.suppress(Exception):
             await self._socket.send_json({"type": "ended", "message": stop.spoken})
 
@@ -358,6 +414,13 @@ class VoiceCall:
         Whisper is the alternative and the two are interchangeable behind
         `cascade.Ear` - one letter apart in the name, and neither key is a
         fallback for the other.
+
+        Route B with neither key hears through Gemini, on the one key every
+        deployment has. The page tells whoever is setting this up to start
+        with LIVE_VOICE=1 and VOICE_ROUTE_B=1, and a server started exactly
+        that way used to have no ear at all: the call died before the
+        greeting, with "the conversation ended unexpectedly" on the page and
+        the reason only in the log.
         """
         settings = self._settings
         if settings.voice_gemini_only:
@@ -379,6 +442,16 @@ class VoiceCall:
                 settings.groq_api_key,
                 settings.whisper_model,
                 timeout_s=settings.whisper_timeout_seconds,
+            )
+        if settings.voice_route_b_enabled and settings.gemini_api_key:
+            log.warning(
+                "Route B has no XAI_API_KEY and no GROQ_API_KEY; "
+                "Gemini is transcribing the caller"
+            )
+            return GeminiEar(
+                settings.gemini_api_key,
+                settings.gemini_text_model,
+                settings.stt_language,
             )
         return None
 
@@ -634,7 +707,12 @@ class VoiceCall:
             self._settings.voice_route_b_enabled
             and not self._settings.voice_route_a_enabled
         ):
-            raise RuntimeError("route B cascade is not available")
+            raise CallUnavailable(
+                "VOICE_ROUTE_B is on and no cascade could be built: there is "
+                "no key to transcribe with (XAI_API_KEY, GROQ_API_KEY or "
+                "GEMINI_API_KEY). Native audio was not opened in its place "
+                "because VOICE_ROUTE_A is off."
+            )
 
         return RotatingLiveSession(
             lambda: GeminiLiveSession(
@@ -734,7 +812,7 @@ class VoiceCall:
                     # caller finished. See Prefetcher.settle.
                     before_reply=self._let_the_prefetch_land,
                 )
-                await self._pump_until_either_ends()
+                failure = await self._pump_until_either_ends()
                 await self._drain_summaries()
                 if model.rotations and self._talking is not None:
                     self._talking.trace.record("rotations", count=model.rotations)
@@ -745,6 +823,12 @@ class VoiceCall:
                     if self._talking is not None:
                         self._talking.trace.record("prefetch", used=self._prefetch.used)
                 await self._send_summary(model.usage)
+                if failure is not None:
+                    # After the summary, so a call that fell over still shows
+                    # what it did and what it cost. Raised rather than
+                    # handled here so it is counted and reported exactly as
+                    # a failure before the first turn is.
+                    raise failure
         except WebSocketDisconnect:
             log.info("browser disconnected")
         except Exception as failed:
@@ -756,22 +840,70 @@ class VoiceCall:
                 minutes=round(self._minutes(), 2),
                 rotations=self._live.rotations if self._live else 0,
             )
-            await self._push(
-                {"type": "error", "message": "the conversation ended unexpectedly"}
-            )
+            self._trace.record("call_failed", error=type(failed).__name__)
+            await self._say_it_failed(failed)
         finally:
             await self._close()
 
-    async def _pump_until_either_ends(self) -> None:
+    async def _say_it_failed(self, failed: Exception) -> None:
+        """Tell the page the call is over, and close the socket saying so.
+
+        The message alone was not enough. The page showed it and stayed on
+        "End Call" with the microphone running, because nothing closed the
+        socket and a failed call looked, from the browser, like a quiet one.
+        """
+        words = UNEXPECTED
+        if isinstance(failed, CallDropped):
+            words = DROPPED
+        elif isinstance(failed, CallUnavailable):
+            words = NOT_SET_UP
+        self.ending = Ending(WENT_WRONG, words)
+        await self._push({"type": "error", "message": words})
+
+    async def _pump_until_either_ends(self) -> Exception | None:
+        """Run the call. Returns what went wrong, or None when nothing did.
+
+        Returned rather than raised so the summary can still be sent first.
+
+        The result used to be thrown away: `asyncio.wait` hands back the
+        finished task and nothing read it. So a Live socket the API closed
+        mid-call ended here exactly as a goodbye does - a summary, no error,
+        no count - and so did anything `Conversation` raised. The page went
+        on showing "listening" to a line with nobody on it.
+        """
         assert self._talking is not None
         reader = asyncio.create_task(self._read_microphone(), name="browser-reader")
         runner = asyncio.create_task(self._talking.run(), name="conversation")
-        _, pending = await asyncio.wait(
+        done, pending = await asyncio.wait(
             {reader, runner}, return_when=asyncio.FIRST_COMPLETED
         )
         for task in pending:
             task.cancel()
         await asyncio.gather(*pending, return_exceptions=True)
+        if reader in done:
+            # The caller hung up. Nothing that happened to the conversation
+            # is owed an explanation, and nobody is left to give one to.
+            for task in done:
+                if not task.cancelled():
+                    task.exception()  # read, so asyncio does not log it as lost
+            return None
+        if runner.cancelled():
+            return None
+        failed = runner.exception()
+        if isinstance(failed, BudgetExceeded):
+            # `_stop_for_budget` has already said so, and set the ending.
+            return None
+        if isinstance(failed, Exception):
+            return failed
+        if failed is not None:
+            raise failed
+        if self._said_goodbye:
+            return None
+        # The model's stream ended and nobody hung up: the far end closed the
+        # socket, which `GeminiLiveSession.events` logs with the close code
+        # and then simply stops. That is the only place the reason is said.
+        self._trace.record("line_dropped")
+        return CallDropped("the model's stream ended while the caller was on the line")
 
     async def _send_summary(self, usage: SessionUsage) -> None:
         assert self._talking is not None

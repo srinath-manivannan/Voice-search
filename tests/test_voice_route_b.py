@@ -110,3 +110,62 @@ async def test_gemini_transcription_charge_is_counted_even_for_empty_text(monkey
     report = usage.breakdown(89, 0.18, 1)
     assert report.line(TRANSCRIPTION).usd == usage.total_usd == 0.0004
     assert report.total_usd == usage.total_usd
+
+
+# -- what Route C answers, and what goes on to the model ----------------------
+
+
+class _Model:
+    """A brain as far as RoutedBrain can tell, counting what it was asked."""
+
+    usage = None
+
+    def __init__(self) -> None:
+        self.asked: list[str] = []
+
+    def remember(self, context: str) -> None:
+        pass
+
+    async def send(self, text: str):
+        self.asked.append(text)
+        yield "from the model"
+
+
+async def _said(brain, text: str) -> str:
+    return "".join([part async for part in brain.send(text)])
+
+
+async def test_a_route_b_call_sends_a_budget_to_the_model_not_a_canned_line():
+    """Every one of these used to be answered by the same English sentence,
+    with no search behind it. Only "which is better" and "compare" ever
+    reached the model, so a Route B call could not find a phone."""
+    from src.voice.route_b import RoutedBrain
+
+    model = _Model()
+    brain = RoutedBrain(model, route_b=True, route_a=False)
+    for text in (
+        "I want a Samsung phone under 20000",
+        "Is it in stock?",
+        "what is the EMI for the first one",
+        "எனக்கு இருபதாயிரத்துக்குள் ஒரு போன் வேண்டும்",
+        "hello",
+        "which is better for night photos",
+    ):
+        assert await _said(brain, text) == "from the model", text
+    assert len(model.asked) == 6
+
+
+async def test_with_no_paid_route_the_fixed_line_is_still_all_it_says():
+    from src.voice.route_b import NO_PAID_ROUTE, RoutedBrain
+
+    model = _Model()
+    brain = RoutedBrain(model, route_b=False, route_a=False)
+    assert await _said(brain, "a phone under 20000") == NO_PAID_ROUTE
+    assert model.asked == []
+
+
+def test_route_c_has_an_answer_for_nothing_but_silence():
+    from src.voice.route_b import deterministic_reply
+
+    assert deterministic_reply("") == "Tell me what you are looking for."
+    assert deterministic_reply("a phone under 20000") is None
