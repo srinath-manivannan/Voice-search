@@ -119,6 +119,12 @@ class _ClosedSocket(Exception):
         return self.code in (None, 1000, 1001, 1005)
 
 
+def _how_it_closed(closed: _ClosedSocket) -> str:
+    """The far end's own code and reason, ready to follow a sentence."""
+    said = " ".join(part for part in (str(closed.code or ""), closed.reason) if part)
+    return f": {said}" if said else ""
+
+
 class _WebsocketAdapter:
     """Translates the library's close exceptions into one the adapter knows.
 
@@ -338,13 +344,18 @@ class GeminiLiveSession:
             try:
                 await self._socket.send(json.dumps(self._setup_message(mode)))
                 await self._await_setup()
-            except _ClosedSocket:
+            except _ClosedSocket as closed:
                 # The server closes the socket on a setup it will not accept,
                 # so the refusal arrives as a close rather than an error message.
                 refused = True
                 if index == len(modes) - 1:
+                    # With the close frame's own words. They are the only
+                    # place a refused key, a retired model id or an exhausted
+                    # quota is named, and "closed during setup" alone sent
+                    # every one of those to the same blind search.
                     raise SetupFailed(
                         "Live API closed the connection during setup"
+                        + _how_it_closed(closed)
                     ) from None
                 continue
             _thinking_modes[model] = mode

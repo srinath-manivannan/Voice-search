@@ -1,11 +1,12 @@
 """WS /ws - one browser voice call.
 
-Accept, rate-limit, hand to the service. Everything the call DOES is in
-`src/web/services/voice_call.py`.
+Accept, rate-limit, hand to the service, and close the socket when the call
+is over. Everything the call DOES is in `src/web/services/voice_call.py`.
 """
 
 from __future__ import annotations
 
+import contextlib
 import logging
 
 from fastapi import FastAPI, WebSocket
@@ -32,19 +33,27 @@ def install(app: FastAPI, settings: Config) -> None:
             await websocket.close(code=POLICY_VIOLATION, reason="live voice is off")
             return
         client = websocket.client.host if websocket.client else "unknown"
-        if not limiter.allow(client):
+        allowed = limiter.allow(client)
+        ledger = websocket.app.state.ledger
+        # Accepted before either refusal below, so the page can show why. A
+        # close before the handshake reaches a browser as a failed connection
+        # with no code and no reason, and the page could only say "the call
+        # ended before it started".
+        await websocket.accept()
+        if not allowed:
             log.warning(
                 "call refused: %s is over %d a minute",
                 client,
                 settings.max_calls_per_minute,
             )
-            await websocket.close(code=POLICY_VIOLATION, reason="too many calls")
+            await websocket.close(
+                code=POLICY_VIOLATION,
+                reason="Too many calls in a minute - please wait and try again",
+            )
             return
-        ledger = websocket.app.state.ledger
-        await websocket.accept()
         if not ledger.allows():
-            # Accepted first so the page can show why: the day's paid
-            # ceiling is spent, and the free Guided call is still there.
+            # The day's paid ceiling is spent, and the free Guided call is
+            # still there.
             await websocket.close(
                 code=POLICY_VIOLATION,
                 reason="Voice calls are paused for today - please use Guided",
@@ -55,3 +64,11 @@ def install(app: FastAPI, settings: Config) -> None:
             await call.run()
         finally:
             ledger.add(call.spent_inr)
+            # Returning from this function does not close the socket: the
+            # server keeps it open until the browser goes. So a call the
+            # agent ended, a budget that stopped it and a model that fell
+            # over all left the page on "End Call" with the microphone still
+            # streaming. Close it, with the reason the page will show.
+            # Suppressed because the browser may have closed it first.
+            with contextlib.suppress(Exception):
+                await websocket.close(code=call.ending.code, reason=call.ending.reason)

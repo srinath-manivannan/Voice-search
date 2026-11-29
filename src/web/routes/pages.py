@@ -12,6 +12,11 @@ from fastapi.responses import HTMLResponse
 from src.agent.persona import GREETING
 from src.chat.copy import SUBTITLE, welcome_line
 from src.config import Config, accent_hover
+from src.web.services.preflight import (
+    looks_like_placeholder,
+    missing_estate_hosts,
+    voice_path,
+)
 
 STATIC = Path(__file__).resolve().parents[1] / "static"
 
@@ -86,16 +91,27 @@ def install_health(app: FastAPI, settings: Config, *, include_warm: bool) -> Non
         value is echoed - only whether each one arrived.
         """
         checks = {
-            "model_key": bool(settings.gemini_api_key),
+            # The example file's own filler is a non-empty string, so "a key
+            # arrived" alone called an unfilled copy ready.
+            "model_key": bool(settings.gemini_api_key)
+            and not looks_like_placeholder(settings.gemini_api_key),
             "catalogue": settings.catalogue_configured
             or getattr(request.app.state, "widget_catalogue", None) is not None,
             "estate": settings.estate_backend != "off",
         }
         body: dict[str, Any] = {"ready": all(checks.values()), "checks": checks}
+        # Beside the checks, not in them: a deploy may run without these, so
+        # they do not decide `ready`. Which variable is missing is in the
+        # start-up log, where a name is safe to read out.
+        body["estate_hosts"] = not missing_estate_hosts(settings)
         if include_warm:
             # The phone shelf is checked and held, so a recommendation will
             # not wait on the build. Widget mode has no shelves, so it does
             # not report this.
             flow = getattr(request.app.state, "guided", None)
             body["warm"] = bool(flow is not None and flow.warm_enough())
+            # What the Voice Call tab will do: off, the native Live voice, or
+            # the cascade. "The voice is not working" was a settings question
+            # nobody could answer without the host's environment in hand.
+            body["voice"] = voice_path(settings)
         return body

@@ -37,6 +37,7 @@ from src.config import Config, load
 from src.observability.reporting import build as build_reporter
 from src.web import errors, middleware, routes
 from src.web.routes.pages import STATIC
+from src.web.services import preflight
 from src.guided.directory import MemoryDirectory
 from src.web.services.chat_v2 import SocketFanout
 from src.web.services.conversation_store import build_store
@@ -84,6 +85,12 @@ def create_app(config: Config | None = None) -> FastAPI:
     app.state.ledger = DailyLedger(settings.daily_spend_cap_inr)
 
     app.state.settings = settings
+    # What this deployment is missing, said once and by name. Warnings and
+    # not errors: whether it may run without a catalogue or an estate host is
+    # for its owner to say, but it should never find out from a caller.
+    for line in preflight.problems(settings):
+        log.warning("config: %s", line)
+    log.info("voice: %s", preflight.voice_path(settings))
     app.state.conversations = build_store(settings)
     app.state.guided_directory = MemoryDirectory()
     # Attached here so a reconnect during a reply shares the generation

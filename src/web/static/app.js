@@ -19,6 +19,10 @@ const state = {
   running: false,
   turns: [],
   config: null,
+  // Why the call is over, said by the server before it closes the socket.
+  // Kept apart from the status line because stop() clears that line, and
+  // the reason used to be wiped a moment after it was shown.
+  ending: null,
 };
 
 const el = (id) => document.getElementById(id);
@@ -226,22 +230,42 @@ async function start() {
         showCost(message.cost);
         showTrace(message.trace, message.trace_file);
         break;
-      case 'error':   setStatus(message.message, 'bad'); break;
+      case 'trace_saved': el('t-file').textContent = message.trace_file || '—'; break;
+      // The agent said goodbye, or a ceiling stopped the call. The server
+      // closes the socket next; this is the sentence to leave on screen.
+      case 'ended':
+        state.ending = { text: message.message || CALL_ENDED, kind: '' };
+        break;
+      case 'error':
+        state.ending = { text: message.message || CALL_FAILED, kind: 'bad' };
+        setStatus(state.ending.text, 'bad');
+        break;
     }
   };
 
+  // Fires only when the SERVER ends it: stop() detaches this before it
+  // closes the socket itself, so hanging up is never reported as a failure.
   state.socket.onclose = (event) => {
-    // A refusal says why ("voice calls are paused for today"); show it.
-    if (event && event.reason) setStatus(event.reason, 'bad');
-    if (state.running) {
-      stop();
-    } else {
-      // The socket went before the call started. Without this the button
-      // stayed disabled on "connecting…" for good.
-      el('toggle').disabled = false;
-      setCtaLabel('Start Call');
-      if (!(event && event.reason)) setStatus('the call ended before it started', 'bad');
+    const wasRunning = state.running;
+    // A message said why first, or the close frame does ("voice calls are
+    // paused for today"). 1000 is a call that finished; anything else is
+    // one that was refused or fell over.
+    let ending = state.ending;
+    if (!ending && event && event.reason) {
+      ending = { text: event.reason, kind: event.code === 1000 ? '' : 'bad' };
     }
+    if (!ending) {
+      ending = wasRunning
+        ? { text: CALL_ENDED, kind: '' }
+        : { text: 'the call ended before it started', kind: 'bad' };
+    }
+    // Always, running or not: the microphone was opened before the socket,
+    // so a call refused at the door still has it, and its light stayed on.
+    stop();
+    // After stop(), which clears the status line. Showing the reason first
+    // meant it was on screen for one frame.
+    setStatus(ending.text, ending.kind);
+    if (wasRunning) log(ending.text, ending.kind || 'dim');
   };
   state.socket.onerror = () => setStatus('connection failed', 'bad');
 
@@ -281,10 +305,17 @@ function startAudio() {
 
 function stop() {
   state.running = false;
+  state.ending = null;
   stopMeter();
   stopLevelLoop();
   flushPlayback();
-  if (state.socket) state.socket.close();
+  if (state.socket) {
+    // Ours to close, so not an ending to report. Left attached, onclose ran
+    // after every hang-up and wrote "the call ended before it started".
+    state.socket.onclose = null;
+    state.socket.onerror = null;
+    state.socket.close();
+  }
   if (state.stream) state.stream.getTracks().forEach((t) => t.stop());  // releases the OS mic light
   if (state.captureContext) state.captureContext.close();
   if (state.playbackContext) state.playbackContext.close();
@@ -577,8 +608,13 @@ function showCost(cost) {
   }
 }
 
+// What the page says when the server ends a call without saying why.
+const CALL_ENDED = 'The call has ended.';
+const CALL_FAILED = 'the conversation ended unexpectedly';
+
 const VOICE_OFF = 'Live voice calling is currently disabled. ' +
-  'To enable it locally, start the server with LIVE_VOICE=1 and VOICE_ROUTE_B=1. ' +
+  'To enable it locally, start the server with LIVE_VOICE=1 (native voice) ' +
+  'or LIVE_VOICE=1 and VOICE_ROUTE_B=1 (the cheaper cascade). ' +
   'You can switch to Chat or Guided yourself if you want to keep going.';
 
 el('toggle').addEventListener('click', async () => {

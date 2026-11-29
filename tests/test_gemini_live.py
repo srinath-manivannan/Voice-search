@@ -135,6 +135,38 @@ async def test_setup_rejection_raises_and_does_not_leak_the_key(config):
     assert "test-key-not-real" not in str(caught.value)
 
 
+async def test_a_refused_setup_says_why_it_was_refused(config):
+    """A bad key, a retired model id and a spent quota all arrive as a close
+    frame, and the reason in it is the only place any of them is named. It was
+    discarded, so each looked like the same "closed during setup"."""
+    from src.voice.gemini_live import _ClosedSocket
+
+    class Refuses(FakeSocket):
+        async def recv(self) -> str:
+            raise _ClosedSocket(1007, "API key not valid. Please pass a valid API key.")
+
+    with pytest.raises(SetupFailed) as caught:
+        async with GeminiLiveSession(config, connect=connector(Refuses([]))):
+            pass
+    said = str(caught.value)
+    assert "1007" in said and "API key not valid" in said
+    # The reason is the server's. The key in the URL is ours, and stays out.
+    assert "test-key-not-real" not in said
+
+
+async def test_a_setup_close_with_no_reason_keeps_the_old_sentence(config):
+    from src.voice.gemini_live import _ClosedSocket
+
+    class Silent(FakeSocket):
+        async def recv(self) -> str:
+            raise _ClosedSocket(None, "")
+
+    with pytest.raises(SetupFailed) as caught:
+        async with GeminiLiveSession(config, connect=connector(Silent([]))):
+            pass
+    assert str(caught.value) == "Live API closed the connection during setup"
+
+
 async def test_audio_and_transcript_are_tagged_with_the_current_turn(config):
     sock = FakeSocket(
         [
